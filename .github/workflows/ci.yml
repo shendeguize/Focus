@@ -1,0 +1,235 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "chore/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  repo-checks:
+    name: Repository Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate YAML files
+        run: |
+          python -m pip install --quiet --disable-pip-version-check pyyaml
+          python - <<'PY'
+          import pathlib
+          import sys
+
+          import yaml
+
+          files = sorted(pathlib.Path(".github").rglob("*.yml")) + sorted(
+              pathlib.Path(".github").rglob("*.yaml")
+          )
+          if not files:
+              print("No YAML files found.")
+              sys.exit(0)
+
+          failed = False
+          for path in files:
+              try:
+                  yaml.safe_load(path.read_text(encoding="utf-8"))
+                  print(f"OK  {path}")
+              except Exception as exc:  # noqa: BLE001
+                  failed = True
+                  print(f"ERR {path}: {exc}")
+          sys.exit(1 if failed else 0)
+          PY
+
+      - name: Check for conflict markers
+        run: |
+          if git grep -nI -E '^(<<<<<<<|=======|>>>>>>>)( |$)' -- .; then
+            echo "::error::Merge conflict markers found in tracked files."
+            exit 1
+          fi
+          echo "No conflict markers found."
+
+  detect:
+    name: Detect Project Stack
+    runs-on: ubuntu-latest
+    outputs:
+      python: ${{ steps.stack.outputs.python }}
+      node: ${{ steps.stack.outputs.node }}
+      rust: ${{ steps.stack.outputs.rust }}
+      go: ${{ steps.stack.outputs.go }}
+      swift: ${{ steps.stack.outputs.swift }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Detect stack
+        id: stack
+        shell: bash
+        run: |
+          {
+            if [ -f pyproject.toml ] || [ -f requirements.txt ] || [ -f setup.py ]; then
+              echo "python=true"
+            else
+              echo "python=false"
+            fi
+            if [ -f package.json ]; then
+              echo "node=true"
+            else
+              echo "node=false"
+            fi
+            if [ -f Cargo.toml ]; then
+              echo "rust=true"
+            else
+              echo "rust=false"
+            fi
+            if [ -f go.mod ]; then
+              echo "go=true"
+            else
+              echo "go=false"
+            fi
+            if [ -f Package.swift ]; then
+              echo "swift=true"
+            else
+              echo "swift=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  python:
+    name: Python Tests
+    needs: detect
+    if: needs.detect.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f pyproject.toml ]; then
+            HAS_DEV=$(python -c "import pathlib, tomllib; data = tomllib.loads(pathlib.Path('pyproject.toml').read_text()); print('yes' if 'dev' in data.get('project', {}).get('optional-dependencies', {}) else 'no')" 2>/dev/null || echo no)
+            if [ "$HAS_DEV" = "yes" ]; then
+              pip install -e ".[dev]"
+            else
+              pip install -e .
+            fi
+          elif [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          elif [ -f setup.py ]; then
+            pip install -e .
+          fi
+          if [ -f requirements-dev.txt ]; then
+            pip install -r requirements-dev.txt
+          fi
+
+      - name: Run tests
+        run: |
+          if [ -d tests ] || [ -f pytest.ini ] || grep -q '\[tool\.pytest' pyproject.toml 2>/dev/null; then
+            python -m pytest -q
+          else
+            echo "No Python test suite found yet — skipping pytest."
+          fi
+
+  node:
+    name: Node.js Tests
+    needs: detect
+    if: needs.detect.outputs.node == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          elif [ -f yarn.lock ]; then
+            corepack enable && yarn install --frozen-lockfile
+          elif [ -f pnpm-lock.yaml ]; then
+            corepack enable && pnpm install --frozen-lockfile
+          else
+            npm install
+          fi
+
+      - name: Lint & test
+        run: |
+          npm run lint --if-present
+          npm test --if-present
+
+  rust:
+    name: Rust Tests
+    needs: detect
+    if: needs.detect.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --all-targets
+
+  go:
+    name: Go Tests
+    needs: detect
+    if: needs.detect.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run tests
+        run: go test ./...
+
+  swift:
+    name: Swift Tests
+    needs: detect
+    if: needs.detect.outputs.swift == 'true'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build & test
+        run: |
+          swift build
+          swift test

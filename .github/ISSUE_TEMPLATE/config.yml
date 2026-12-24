@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Contributing Guide / 贡献指南
+    url: https://github.com/shendeguize/Focus/blob/main/CONTRIBUTING.md
+    about: Read branch, testing, and PR guidelines before contributing.
+  - name: Report a Security Vulnerability / 报告安全问题
+    url: https://github.com/shendeguize/Focus/security/advisories/new
+    about: Please report security issues privately.
